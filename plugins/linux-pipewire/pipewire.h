@@ -32,6 +32,8 @@ struct obs_pipewire_connect_stream_info {
 	struct pw_properties *stream_properties;
 	struct {
 		bool cursor_visible;
+		void (*cursor_position_changed)(void *data, bool valid, int x, int y);
+		void *cursor_position_data;
 	} screencast;
 	struct {
 		const enum spa_media_subtype *subtype;

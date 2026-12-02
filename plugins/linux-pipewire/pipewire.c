@@ -122,6 +122,8 @@ struct _obs_pipewire_stream {
 		int hotspot_x, hotspot_y;
 		int width, height;
 		gs_texture_t *texture;
+		void (*position_changed)(void *data, bool valid, int x, int y);
+		void *position_data;
 	} cursor;
 
 	struct obs_video_info video_info;
@@ -921,6 +923,16 @@ read_metadata:
 		obs_pw_stream->cursor.y = cursor->position.y;
 	}
 
+	if (obs_pw_stream->cursor.position_changed) {
+		const int x = obs_pw_stream->cursor.x;
+		const int y = obs_pw_stream->cursor.y;
+		const bool valid = obs_pw_stream->texture && obs_pw_stream->cursor.visible &&
+				   obs_pw_stream->cursor.valid && x >= 0 && y >= 0 &&
+				   (uint32_t)x < obs_pipewire_stream_get_width(obs_pw_stream) &&
+				   (uint32_t)y < obs_pipewire_stream_get_height(obs_pw_stream);
+		obs_pw_stream->cursor.position_changed(obs_pw_stream->cursor.position_data, valid, x, y);
+	}
+
 	pw_stream_queue_buffer(obs_pw_stream->stream, b);
 
 	obs_leave_graphics();
@@ -1069,6 +1081,9 @@ static void on_state_changed_cb(void *user_data, enum pw_stream_state old, enum 
 
 	obs_pipewire_stream *obs_pw_stream = user_data;
 
+	if (state != PW_STREAM_STATE_STREAMING && obs_pw_stream->cursor.position_changed)
+		obs_pw_stream->cursor.position_changed(obs_pw_stream->cursor.position_data, false, 0, 0);
+
 	blog(LOG_INFO, "[pipewire] Stream %p state: \"%s\" (error: %s)", obs_pw_stream->stream,
 	     pw_stream_state_as_string(state), error ? error : "none");
 }
@@ -1204,6 +1219,8 @@ obs_pipewire_stream *obs_pipewire_connect_stream(obs_pipewire *obs_pw, obs_sourc
 	obs_pw_stream->obs_pw = obs_pw;
 	obs_pw_stream->source = source;
 	obs_pw_stream->cursor.visible = connect_info->screencast.cursor_visible;
+	obs_pw_stream->cursor.position_changed = connect_info->screencast.cursor_position_changed;
+	obs_pw_stream->cursor.position_data = connect_info->screencast.cursor_position_data;
 	obs_pw_stream->framerate.set = connect_info->video.framerate != NULL;
 	obs_pw_stream->resolution.set = connect_info->video.resolution != NULL;
 	obs_pw_stream->sync.acquire_syncobj_fd = -1;
@@ -1394,7 +1411,9 @@ void obs_pipewire_stream_video_render(obs_pipewire_stream *obs_pw_stream, gs_eff
 
 void obs_pipewire_stream_set_cursor_visible(obs_pipewire_stream *obs_pw_stream, bool cursor_visible)
 {
+	obs_enter_graphics();
 	obs_pw_stream->cursor.visible = cursor_visible;
+	obs_leave_graphics();
 }
 
 void obs_pipewire_stream_destroy(obs_pipewire_stream *obs_pw_stream)

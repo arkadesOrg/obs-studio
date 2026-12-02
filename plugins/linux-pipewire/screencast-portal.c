@@ -54,10 +54,38 @@ struct screencast_portal_capture {
 
 	uint32_t pipewire_node;
 	bool cursor_visible;
+	GMutex cursor_position_lock;
+	bool cursor_position_valid;
+	int cursor_x, cursor_y;
 
 	obs_pipewire *obs_pw;
 	obs_pipewire_stream *obs_pw_stream;
 };
+
+static void cursor_position_changed(void *data, bool valid, int x, int y)
+{
+	struct screencast_portal_capture *capture = data;
+
+	g_mutex_lock(&capture->cursor_position_lock);
+	capture->cursor_position_valid = valid;
+	capture->cursor_x = x;
+	capture->cursor_y = y;
+	g_mutex_unlock(&capture->cursor_position_lock);
+}
+
+static void get_cursor_position(void *data, calldata_t *params)
+{
+	struct screencast_portal_capture *capture = data;
+
+	/* Report the hotspot in rendered source pixels, before scene transforms. */
+	g_mutex_lock(&capture->cursor_position_lock);
+	const bool valid = capture->cursor_visible && capture->cursor_position_valid &&
+			   obs_source_showing(capture->source);
+	calldata_set_bool(params, "valid", valid);
+	calldata_set_int(params, "x", valid ? capture->cursor_x : 0);
+	calldata_set_int(params, "y", valid ? capture->cursor_y : 0);
+	g_mutex_unlock(&capture->cursor_position_lock);
+}
 
 /* ------------------------------------------------- */
 
@@ -190,6 +218,8 @@ static void on_pipewire_remote_opened_cb(GObject *source, GAsyncResult *res, voi
 		.screencast =
 			{
 				.cursor_visible = capture->cursor_visible,
+				.cursor_position_changed = cursor_position_changed,
+				.cursor_position_data = capture,
 			},
 	};
 
@@ -480,6 +510,7 @@ static bool reload_session_cb(obs_properties_t *properties, obs_property_t *prop
 	g_clear_pointer(&capture->restore_token, bfree);
 	g_clear_pointer(&capture->obs_pw_stream, obs_pipewire_stream_destroy);
 	g_clear_pointer(&capture->obs_pw, obs_pipewire_destroy);
+	cursor_position_changed(capture, false, 0, 0);
 
 	if (capture->session_handle) {
 		blog(LOG_DEBUG, "[pipewire] Cleaning previous session %s", capture->session_handle);
@@ -509,48 +540,37 @@ static const char *screencast_portal_window_capture_get_name(void *data)
 	return obs_module_text("PipeWireWindowCapture");
 }
 
-static void *screencast_portal_desktop_capture_create(obs_data_t *settings, obs_source_t *source)
+static void *screencast_portal_capture_create_type(obs_data_t *settings, obs_source_t *source,
+						  enum obs_portal_capture_type capture_type)
 {
 	struct screencast_portal_capture *capture;
 
 	capture = bzalloc(sizeof(struct screencast_portal_capture));
-	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_MONITOR;
+	capture->capture_type = capture_type;
 	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
 	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
 	capture->source = source;
+	g_mutex_init(&capture->cursor_position_lock);
+	proc_handler_add(obs_source_get_proc_handler(source), "void get_cursor_position(out bool valid, out int x, out int y)",
+			 get_cursor_position, capture);
 
 	init_screencast_capture(capture);
 
 	return capture;
 }
+static void *screencast_portal_desktop_capture_create(obs_data_t *settings, obs_source_t *source)
+{
+	return screencast_portal_capture_create_type(settings, source, OBS_PORTAL_CAPTURE_TYPE_MONITOR);
+}
+
 static void *screencast_portal_window_capture_create(obs_data_t *settings, obs_source_t *source)
 {
-	struct screencast_portal_capture *capture;
-
-	capture = bzalloc(sizeof(struct screencast_portal_capture));
-	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_WINDOW;
-	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
-	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
-	capture->source = source;
-
-	init_screencast_capture(capture);
-
-	return capture;
+	return screencast_portal_capture_create_type(settings, source, OBS_PORTAL_CAPTURE_TYPE_WINDOW);
 }
 
 static void *screencast_portal_capture_create(obs_data_t *settings, obs_source_t *source)
 {
-	struct screencast_portal_capture *capture;
-
-	capture = bzalloc(sizeof(struct screencast_portal_capture));
-	capture->capture_type = OBS_PORTAL_CAPTURE_TYPE_UNIFIED;
-	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
-	capture->restore_token = bstrdup(obs_data_get_string(settings, "RestoreToken"));
-	capture->source = source;
-
-	init_screencast_capture(capture);
-
-	return capture;
+	return screencast_portal_capture_create_type(settings, source, OBS_PORTAL_CAPTURE_TYPE_UNIFIED);
 }
 
 static void screencast_portal_capture_destroy(void *data)
@@ -574,6 +594,7 @@ static void screencast_portal_capture_destroy(void *data)
 	obs_pipewire_destroy(capture->obs_pw);
 	g_cancellable_cancel(capture->cancellable);
 	g_clear_object(&capture->cancellable);
+	g_mutex_clear(&capture->cursor_position_lock);
 	bfree(capture);
 }
 
@@ -621,10 +642,15 @@ static void screencast_portal_capture_update(void *data, obs_data_t *settings)
 {
 	struct screencast_portal_capture *capture = data;
 
-	capture->cursor_visible = obs_data_get_bool(settings, "ShowCursor");
+	const bool cursor_visible = obs_data_get_bool(settings, "ShowCursor");
+	g_mutex_lock(&capture->cursor_position_lock);
+	if (capture->cursor_visible != cursor_visible)
+		capture->cursor_position_valid = false;
+	capture->cursor_visible = cursor_visible;
+	g_mutex_unlock(&capture->cursor_position_lock);
 
 	if (capture->obs_pw_stream)
-		obs_pipewire_stream_set_cursor_visible(capture->obs_pw_stream, capture->cursor_visible);
+		obs_pipewire_stream_set_cursor_visible(capture->obs_pw_stream, cursor_visible);
 }
 
 static void screencast_portal_capture_show(void *data)
